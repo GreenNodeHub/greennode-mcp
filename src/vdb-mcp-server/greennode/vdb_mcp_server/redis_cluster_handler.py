@@ -30,8 +30,10 @@ resource``. A wrong ``action`` still answers 200 and does nothing.
 from __future__ import annotations
 
 from greennode.mcp_core.validators import validate_id
+from greennode.vdb_mcp_server.catalog_handler import REDIS_PATHS
 from greennode.vdb_mcp_server.client import DEFAULT_USER_TYPE, UserType, VdbClient
 from greennode.vdb_mcp_server.config import VDB_MEMORY_SERVICE, VdbConfig
+from greennode.vdb_mcp_server.discovery_cache import DiscoveryCache
 from greennode.vdb_mcp_server.guards import require_write
 from greennode.vdb_mcp_server.models import (
     ActionData,
@@ -172,11 +174,13 @@ class RedisClusterHandler:
         mcp,
         config: VdbConfig,
         client: VdbClient,
+        cache: DiscoveryCache,
         allow_write: bool = False,
     ):
         self.mcp = mcp
         self.config = config
         self.client = client
+        self.cache = cache
         self.allow_write = allow_write
 
         # One literal name per registration: the monorepo Conventions job reads
@@ -246,6 +250,76 @@ class RedisClusterHandler:
             "PUT", path, service=VDB_MEMORY_SERVICE, json=body, user_type=user_type
         )
         return [OrderResult.from_api(row) for row in as_list(raw)]
+
+    async def _catalogue_rows(self, tool: str, path: str, zone_id: str) -> list[dict]:
+        """Read one of this family's zone-scoped catalogues through the cache.
+
+        The key matches ``CatalogHandler._fetch`` -- ``(path, params)`` -- so a
+        row read here and the same row served by ``list_redis_flavors`` /
+        ``list_redis_volume_types`` share one cache entry, never two fetches.
+        """
+        params = {"zoneId": zone_id}
+        key = (path, tuple(sorted(params.items())))
+
+        async def fetch():
+            return await self.client.call("GET", path, service=VDB_MEMORY_SERVICE, params=params)
+
+        return as_list(await self.cache.get_or_fetch(tool, key, fetch))
+
+    async def _validate_create_spec(self, spec: CreateRedisClusterDto) -> None:
+        """Cross-check a create body against the zone's catalogues, or raise.
+
+        Everything checked here is a mistake the platform answers with a bare
+        ``in_valid`` that names no field: flavour and volume-type ids are per
+        zone, and the per-node storage size must sit inside the chosen volume
+        type's ``min_volume_size``/``max_volume_size`` bounds. The catalogues
+        are the same cached reads the list tools serve, so this costs at most
+        one pair of GETs per zone (found by QC, 2026-12-24: the dry-run used
+        to preview all three mistakes as a valid order).
+        """
+        zone = spec.locateZoneId
+        flavors = await self._catalogue_rows("list_redis_flavors", REDIS_PATHS["flavors"], zone)
+        volume_types = await self._catalogue_rows(
+            "list_redis_volume_types", REDIS_PATHS["volume_types"], zone
+        )
+        if not flavors and not volume_types:
+            raise ValueError(
+                f"Zone '{zone}' offers no Redis Cluster flavours or volume types. Check "
+                "locateZoneId against list_relational_zones, and re-read the catalogues "
+                "with refresh=True if the zone's ids were just added."
+            )
+        if not any(str(row.get("id")) == spec.packageId for row in flavors):
+            raise ValueError(
+                f"packageId '{spec.packageId}' is not a Redis Cluster flavour of zone "
+                f"'{zone}'. Flavour ids are per zone, and the platform refuses a "
+                "mismatched create with a bare 'in_valid' -- take packageId from "
+                f"list_redis_flavors with zone_id='{zone}'."
+            )
+        type_rows = [row for row in volume_types if str(row.get("id")) == spec.volumeTypeId]
+        if not type_rows:
+            raise ValueError(
+                f"volumeTypeId '{spec.volumeTypeId}' is not a Redis Cluster volume type "
+                f"of zone '{zone}'. Volume type ids are per zone, and the platform "
+                "refuses a mismatched create with a bare 'in_valid' -- take volumeTypeId "
+                f"from list_redis_volume_types with zone_id='{zone}'."
+            )
+        minimum = type_rows[0].get("minVolumeSize")
+        maximum = type_rows[0].get("maxVolumeSize")
+        below = minimum is not None and spec.volumeSize < minimum
+        above = maximum is not None and spec.volumeSize > maximum
+        if below or above:
+            if minimum is None:
+                accepted = f"at most {maximum} GB"
+            elif maximum is None:
+                accepted = f"at least {minimum} GB"
+            else:
+                accepted = f"between {minimum} and {maximum} GB"
+            raise ValueError(
+                f"volumeSize {spec.volumeSize} GB is outside the bounds of volume type "
+                f"'{spec.volumeTypeId}' in zone '{zone}', which accepts {accepted} per "
+                "node (min_volume_size/max_volume_size from list_redis_volume_types). "
+                "The platform refuses the create with a bare 'in_valid'."
+            )
 
     # ------------------------------------------------------------------
     # reads
@@ -335,8 +409,13 @@ class RedisClusterHandler:
         Validates the whole body locally -- including the 16-128 character
         password rule and the deployment-mode shape (`numberOfNodes` for
         non-sharding, `numberOfShards` for sharding), both of which the API
-        reports only as `in_valid` -- and sends nothing.
+        reports only as `in_valid` -- then cross-checks the zone against this
+        family's catalogues with read-only GETs (cached, like the list tools):
+        `packageId` and `volumeTypeId` must appear in `locateZoneId`'s
+        catalogue rows, and `volumeSize` must sit inside the chosen volume
+        type's `min_volume_size`/`max_volume_size`. Places no order.
         """
+        await self._validate_create_spec(spec)
         return DryRunData(
             tool="create_redis_cluster",
             method="POST",
@@ -347,8 +426,6 @@ class RedisClusterHandler:
             warnings=[
                 "Raises a BILLABLE order; the monthly cost is per node, so it scales with "
                 "numberOfNodes (or numberOfShards x (1 + numberOfReplicas)).",
-                "packageId and volumeTypeId must come from the same zone as locateZoneId -- "
-                "both catalogues are per-zone and omitting a zone describes HCM03-1A only.",
                 "The new cluster gets a 0.0.0.0/0 rule on the Redis port regardless of "
                 "publicAccess; narrow it with update_redis_cluster_secrules afterwards.",
             ],
@@ -442,7 +519,8 @@ class RedisClusterHandler:
         - `packageId` and `volumeTypeId` must come from
           `list_redis_flavors` / `list_redis_volume_types` **for the zone in
           `locateZoneId`**; `volumeSize` must sit inside the volume type's
-          bounds. Mixing zones yields `in_valid`.
+          bounds. Mixing zones yields `in_valid` -- all three cross-checked
+          against the catalogues before the order is raised.
         - `netIds` takes **subnet** ids, not network ids.
         - The AUTH password must be **16-128** characters — letters, digits
           and `$ ^ _ < >` only, starting with a letter and ending
@@ -482,6 +560,11 @@ class RedisClusterHandler:
            `0.0.0.0/0`; narrow it.
         """
         require_write(self.allow_write)
+        # Refuse the same-invalid payloads the dry run refuses, before raising
+        # a billable order the platform would then reject with a nameless
+        # `in_valid` -- an order that bills and fails is the worst outcome
+        # this guard exists to prevent.
+        await self._validate_create_spec(spec)
         orders = await self._order(CLUSTER_BASE, spec.model_dump(exclude_none=True), user_type)
         return OrderData(orders=orders, instance_name=spec.name, next_step=ORDER_NEXT_STEP)
 

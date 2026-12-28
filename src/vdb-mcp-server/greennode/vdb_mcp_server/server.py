@@ -315,7 +315,7 @@ def register_handlers(
     MemoryStorageHandler(mcp, config, client, cache, allow_write=allow_write)
     PostgresqlClusterHandler(mcp, config, client, allow_write=allow_write)
     PostgresqlBackupHandler(mcp, config, client, cache, allow_write=allow_write)
-    RedisClusterHandler(mcp, config, client, allow_write=allow_write)
+    RedisClusterHandler(mcp, config, client, cache, allow_write=allow_write)
     RedisBackupHandler(mcp, config, client, cache, allow_write=allow_write)
     KafkaClusterHandler(mcp, config, client, allow_write=allow_write)
     KafkaTopicHandler(mcp, config, client, allow_write=allow_write)

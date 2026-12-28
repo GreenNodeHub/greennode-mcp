@@ -575,10 +575,10 @@ every other write had passed.
 | `list_redis_clusters` | read | The project's clusters. The family's **own** listing — no mixed rows, **no filters at all**; pagination is mandatory |
 | `get_redis_cluster` | read | One cluster in full detail, with the `address` map, fixed/floating IPs and proxy nodes |
 | `list_redis_cluster_secrules` | read | Security rules guarding the cluster — **borrowed** from the memory instance endpoint |
-| `create_redis_cluster_dryrun` | read | Preview the order a create would place |
+| `create_redis_cluster_dryrun` | read | Preview the order a create would place — cross-checks the zone first (read-only catalogue GETs; no order raised): `packageId`/`volumeTypeId` must come from `locateZoneId`'s catalogues and `volumeSize` must sit inside the volume type's bounds, or the preview is refused |
 | `resize_redis_cluster_dryrun` | read | Preview a resize order |
 | `delete_redis_cluster_dryrun` | read | Preview a delete, including the backup options |
-| `create_redis_cluster` | **write** | Order a cluster — or restore one, by carrying a `backupPointId`. Billable, **per node**, asynchronous. Backup must be enabled **here** (policy + location + schedule) — a cluster created without it can never gain one |
+| `create_redis_cluster` | **write** | Order a cluster — or restore one, by carrying a `backupPointId`. Billable, **per node**, asynchronous. The zone and bounds cross-check (same rules as the dry-run) runs **before** the order is raised. Backup must be enabled **here** (policy + location + schedule) — a cluster created without it can never gain one |
 | `resize_redis_cluster` | **destructive** | Resize one axis — `VOLUME-SIZE`, `VOLUME-TYPE`, `NUMBER-OF-NODES` or `FLAVOR` (an axis this family has that the PostgreSQL resize lacks). Billable; shrinking nodes destroys them. `NUMBER-OF-NODES` needs `deploymentMode` from the row and moves **±1 node per resize** (3-10 absolute). The order is **raised, not applied** — poll for the field to change, not for settled; a second edit before it lands is refused `400` |
 | `update_redis_cluster_setting` | **write** | Password, public access, backup schedule, slowlog — a **patch**: omit means unchanged. The backup schedule only **adjusts** a cluster created with backup — on a config-less cluster `backupAuto` is refused `400` |
 | `update_redis_cluster_config_group` | **write** | Attach a configuration group, or `""` to detach. The wire field is `configGroupId` here, where the create calls it `configId` |

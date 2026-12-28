@@ -1788,6 +1788,23 @@ class CreateRedisClusterDto(_Dto):
         # this passes.
         return None if value is None else validate_memory_password(value)
 
+    @field_validator("netIds")
+    @classmethod
+    def _net_ids_are_subnet_ids(cls, value: list[str]) -> list[str]:
+        # The field is named netIds but the create wants SUBNET ids: a
+        # network id is what the name invites, and the platform refuses one
+        # with a bare `in_valid`. The same-name-different-value trap is real
+        # -- a backup row's netIds carry NETWORK ids -- so the check names
+        # the fix rather than leaving the caller to guess at the prefix.
+        for item in value:
+            if not item.startswith("sub-"):
+                raise ValueError(
+                    f"netIds takes SUBNET ids ('sub-...', from list_memory_subnets), not "
+                    f"network ids -- '{item}' is not a subnet id. The create refuses "
+                    "anything else with a bare 'in_valid'."
+                )
+        return value
+
     @model_validator(mode="after")
     def _deployment_shape(self) -> "CreateRedisClusterDto":
         # The two modes size the cluster on different fields, so a body mixing

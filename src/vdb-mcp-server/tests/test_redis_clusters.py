@@ -21,6 +21,7 @@ import respx
 from greennode.mcp_core.auth import TokenManager
 from greennode.vdb_mcp_server.client import VdbClient
 from greennode.vdb_mcp_server.config import load_config
+from greennode.vdb_mcp_server.discovery_cache import DiscoveryCache
 from greennode.vdb_mcp_server.models import (
     ActionData,
     CreateRedisClusterDto,
@@ -45,13 +46,18 @@ VOLUME_TYPE_ID = "rdst-63e28e83-165c-4a6d-8cd4-36ed37f1b65d"
 CLUSTER_ID = "rd-3f2a8c94-6b1e-4d8a-9c72-e5d14b0a9f38"
 CONFIG_GROUP_ID = "cfg-98a148e4-8eb8-4aa5-a5a2-bcdbfd3b821b"
 
+ZONE = "HCM03-1A"
+OTHER_ZONE = "HCM03-1B"
+OTHER_ZONE_PACKAGE_ID = "rdp-8cf01d92-4a97-4a6d-8cd4-36ed37f1b65d"
+OTHER_ZONE_VOLUME_TYPE_ID = "rdst-77e28e83-165c-4a6d-8cd4-36ed37f1b65d"
+
 PASSWORD = "Rediscachepass123"  # 17 chars: the memory-family rule, which this family shares
 
 
 def _valid_create_spec(**over):
     payload = {
         "name": "mcp-redis-cluster-1",
-        "locateZoneId": "HCM03-1A",
+        "locateZoneId": ZONE,
         "packageId": PACKAGE_ID,
         "volumeTypeId": VOLUME_TYPE_ID,
         "volumeSize": 50,
@@ -63,6 +69,61 @@ def _valid_create_spec(**over):
     }
     payload.update(over)
     return CreateRedisClusterDto(**payload)
+
+
+def _flavor_row(flavor_id=PACKAGE_ID, zone=ZONE):
+    """One raw catalogue row, camelCase as the wire sends it. The bounds matter
+    only on the volume type; the flavour row needs just the id and zone."""
+    return {
+        "id": flavor_id,
+        "name": "redis.s-general-2x4",
+        "isDefault": True,
+        "networkPerformance": "Up to 1 Gbps",
+        "ram": 4,
+        "vcpus": 2,
+        "locateZoneId": zone,
+    }
+
+
+def _volume_type_row(type_id=VOLUME_TYPE_ID, zone=ZONE, min_volume_size=20, max_volume_size=3000):
+    return {
+        "id": type_id,
+        "name": "SSD-Redis-IOPS3000",
+        "minVolumeSize": min_volume_size,
+        "maxVolumeSize": max_volume_size,
+        "zoneId": zone,
+        "iops": 3000,
+    }
+
+
+def mock_redis_catalogues(
+    mock,
+    flavor_by_zone=None,
+    volume_type_by_zone=None,
+):
+    """Mock IAM plus the two zone-scoped catalogue endpoints the create dry-run reads.
+
+    Each endpoint answers per the requested `zoneId`, like the real API: ids
+    differ per zone, and requesting an unknown zone yields no rows for it.
+    """
+    mock_iam(mock)
+    # `is None` rather than truthiness: an explicit empty map means "this
+    # zone has no rows" and must not fall back to the default.
+    flavors = flavor_by_zone if flavor_by_zone is not None else {ZONE: [_flavor_row()]}
+    volume_types = (
+        volume_type_by_zone if volume_type_by_zone is not None else {ZONE: [_volume_type_row()]}
+    )
+
+    def respond_flavors(request):
+        requested = request.url.params.get("zoneId", ZONE)
+        return httpx.Response(200, json=envelope(flavors.get(requested, [])))
+
+    def respond_volume_types(request):
+        requested = request.url.params.get("zoneId", ZONE)
+        return httpx.Response(200, json=envelope(volume_types.get(requested, [])))
+
+    respx.get(f"{MEMORY}/v1/redis-cluster/flavors").mock(side_effect=respond_flavors)
+    respx.get(f"{MEMORY}/v1/redis-cluster/volume-types").mock(side_effect=respond_volume_types)
 
 
 def _cluster_row(cluster_id=CLUSTER_ID, name="mcp-redis-cluster-1", status="ACTIVE"):
@@ -167,7 +228,9 @@ ACTION_RESPONSE = envelope(
 def _handler(sample_config, allow_write):
     config = load_config(sample_config)
     client = VdbClient(config, TokenManager(config))
-    return RedisClusterHandler(MCPServer("test"), config, client, allow_write=allow_write)
+    return RedisClusterHandler(
+        MCPServer("test"), config, client, DiscoveryCache(), allow_write=allow_write
+    )
 
 
 @pytest.fixture
@@ -246,6 +309,14 @@ def test_create_dto_defaults():
     assert spec.backupAuto is False
     assert spec.enableProxies is False
     assert spec.enableSlowlog is False
+
+
+def test_create_dto_rejects_network_ids_in_netids():
+    """netIds wants SUBNET ids. The field name invites a network id, and the
+    API refuses one with a nameless in_valid -- the backup rows carry
+    networks under the same name, which is how the mix-up happens."""
+    with pytest.raises(pydantic.ValidationError, match="SUBNET"):
+        _valid_create_spec(netIds=["net-7cc39ad2-a00f-4edd-8e8b-5f5aaa3eeffe"])
 
 
 def test_create_dto_bounds_backup_retention_in_days():
@@ -420,9 +491,13 @@ async def test_write_tools_refuse_without_allow_write(readonly_handler):
         await readonly_handler.delete_redis_cluster(CLUSTER_ID, None)
 
 
+@respx.mock
 @pytest.mark.asyncio
 async def test_read_only_still_serves_the_dry_runs(readonly_handler):
-    """Planning an order must not require the right to place one."""
+    """Planning an order must not require the right to place one. The create
+    preview reads the catalogues to cross-check the zone -- read-only GETs a
+    read-only server may make."""
+    mock_redis_catalogues(respx.mock)
     for result in (
         await readonly_handler.create_redis_cluster_dryrun(_valid_create_spec()),
         await readonly_handler.resize_redis_cluster_dryrun(
@@ -541,15 +616,20 @@ async def test_secrules_are_read_from_the_memory_instance_endpoint(handler):
 
 
 # --------------------------------------------------------------------------
-# dry runs -- nothing reaches the wire
+# dry runs -- no order reaches the wire (the create preview reads the
+# catalogues: the layer of validation the platform refuses to name)
 # --------------------------------------------------------------------------
 
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_create_dryrun_previews_the_order_and_sends_nothing(handler):
+async def test_create_dryrun_previews_the_order_without_placing_it(handler):
+    mock_redis_catalogues(respx.mock)
+    order_route = respx.post(f"{MEMORY}/v1/redis-cluster").mock(
+        return_value=httpx.Response(200, json=ORDER_RESPONSE)
+    )
     result = await handler.create_redis_cluster_dryrun(_valid_create_spec())
-    assert not respx.mock.calls, "a dry run must not touch the API"
+    assert not order_route.called, "a dry run must place no order"
     assert result.tool == "create_redis_cluster"
     assert result.method == "POST"
     assert result.path == "/v1/redis-cluster"
@@ -558,7 +638,96 @@ async def test_create_dryrun_previews_the_order_and_sends_nothing(handler):
     joined = " ".join(result.warnings)
     assert "BILLABLE" in joined
     assert "per node" in joined
-    assert "same zone" in joined
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_dryrun_passes_a_spec_whose_ids_match_the_zone_catalogues(handler):
+    """The happy path through the cross-checks: zone-matching ids and an
+    in-bounds volumeSize return the preview, not an error."""
+    mock_redis_catalogues(
+        respx.mock,
+        flavor_by_zone={
+            ZONE: [_flavor_row()],
+            OTHER_ZONE: [_flavor_row(OTHER_ZONE_PACKAGE_ID, OTHER_ZONE)],
+        },
+        volume_type_by_zone={
+            ZONE: [_volume_type_row()],
+            OTHER_ZONE: [_volume_type_row(OTHER_ZONE_VOLUME_TYPE_ID, OTHER_ZONE)],
+        },
+    )
+    result = await handler.create_redis_cluster_dryrun(_valid_create_spec())
+    assert isinstance(result, DryRunData)
+    assert result.body["locateZoneId"] == ZONE
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_dryrun_rejects_a_volume_size_below_the_types_minimum(handler):
+    """volumeSize 10 under a min_volume_size of 20 must not preview as a
+    valid order -- the bounds ship in list_redis_volume_types, so the check
+    needs no create to fail first."""
+    mock_redis_catalogues(respx.mock)
+    with pytest.raises(ValueError, match="volumeSize"):
+        await handler.create_redis_cluster_dryrun(_valid_create_spec(volumeSize=10))
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_dryrun_rejects_a_volume_size_above_the_types_maximum(handler):
+    mock_redis_catalogues(respx.mock, volume_type_by_zone={ZONE: [_volume_type_row()]})
+    with pytest.raises(ValueError, match="volumeSize"):
+        await handler.create_redis_cluster_dryrun(_valid_create_spec(volumeSize=4000))
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_dryrun_rejects_a_flavour_id_from_another_zone(handler):
+    """packageId of HCM03-1A with locateZoneId HCM03-1B: the catalogue for the
+    requested zone carries different ids, so the preview refuses to bless
+    the mix the platform answers with a nameless in_valid."""
+    mock_redis_catalogues(
+        respx.mock,
+        flavor_by_zone={
+            ZONE: [_flavor_row()],
+            OTHER_ZONE: [_flavor_row(OTHER_ZONE_PACKAGE_ID, OTHER_ZONE)],
+        },
+        volume_type_by_zone={
+            ZONE: [_volume_type_row()],
+            OTHER_ZONE: [_volume_type_row(OTHER_ZONE_VOLUME_TYPE_ID, OTHER_ZONE)],
+        },
+    )
+    with pytest.raises(ValueError, match="packageId"):
+        await handler.create_redis_cluster_dryrun(_valid_create_spec(locateZoneId=OTHER_ZONE))
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_dryrun_rejects_a_volume_type_id_from_another_zone(handler):
+    mock_redis_catalogues(
+        respx.mock,
+        flavor_by_zone={
+            ZONE: [_flavor_row()],
+            OTHER_ZONE: [_flavor_row(OTHER_ZONE_PACKAGE_ID, OTHER_ZONE)],
+        },
+        volume_type_by_zone={
+            ZONE: [_volume_type_row()],
+            OTHER_ZONE: [_volume_type_row(OTHER_ZONE_VOLUME_TYPE_ID, OTHER_ZONE)],
+        },
+    )
+    spec = _valid_create_spec(locateZoneId=OTHER_ZONE, packageId=OTHER_ZONE_PACKAGE_ID)
+    with pytest.raises(ValueError, match="volumeTypeId"):
+        await handler.create_redis_cluster_dryrun(spec)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_dryrun_refuses_a_zone_with_no_catalogue(handler):
+    """A zone whose catalogues answer empty is most likely not a zone at all
+    -- refuse rather than preview against nothing."""
+    mock_redis_catalogues(respx.mock, flavor_by_zone={}, volume_type_by_zone={})
+    with pytest.raises(ValueError, match="no Redis Cluster flavours"):
+        await handler.create_redis_cluster_dryrun(_valid_create_spec())
 
 
 @respx.mock
@@ -613,7 +782,7 @@ async def test_create_posts_to_the_controller_root_not_a_payment_path(handler):
     """The relational and memory creates post to /payment/database-instances;
     this family's create posts to the controller root -- same order flow,
     different address."""
-    mock_iam(respx.mock)
+    mock_redis_catalogues(respx.mock)
     route = respx.post(f"{MEMORY}/v1/redis-cluster").mock(
         return_value=httpx.Response(200, json=ORDER_RESPONSE)
     )
@@ -628,6 +797,21 @@ async def test_create_posts_to_the_controller_root_not_a_payment_path(handler):
     assert body["packageId"] == PACKAGE_ID
     assert body["deploymentMode"] == "non-sharding"
     assert "redisPassword" in body
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_validates_the_zone_and_bounds_before_ordering(handler):
+    """The real create refuses the same-invalid payloads the dry run does,
+    and refuses them BEFORE the order route -- an out-of-bounds volumeSize
+    must not raise a billable order the platform would then reject."""
+    mock_redis_catalogues(respx.mock)
+    order_route = respx.post(f"{MEMORY}/v1/redis-cluster").mock(
+        return_value=httpx.Response(200, json=ORDER_RESPONSE)
+    )
+    with pytest.raises(ValueError, match="volumeSize"):
+        await handler.create_redis_cluster(_valid_create_spec(volumeSize=10), "IAM_USER")
+    assert not order_route.called
 
 
 @pytest.mark.asyncio

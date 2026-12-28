@@ -1174,6 +1174,22 @@ id filled from the path (`request.setId(clusterId)` — the body carries no id),
 and its `type` axis set is `VOLUME-SIZE` / `VOLUME-TYPE` / `NUMBER-OF-NODES` /
 **`FLAVOR`** — an axis the pg resize lacks.
 
+**The create's zone and bounds are cross-checked before any order is raised**
+(added after QC, 2026-12-24: the dry-run used to preview three invalid
+payloads as a valid order, because the platform reports every one of them
+only as a nameless `in_valid` on the real create). Both
+`create_redis_cluster_dryrun` and `create_redis_cluster` call
+`_validate_create_spec`, which reads the two zone-scoped catalogues through
+the shared `DiscoveryCache` (same keys as the list tools — one fetch per zone,
+not per call) and refuses the body when `packageId` or `volumeTypeId` is
+missing from `locateZoneId`'s rows, when both catalogues answer empty (most
+likely not a zone), or when `volumeSize` sits outside the chosen volume
+type's `min_volume_size`/`max_volume_size`. The dry-run stays annotated
+`READ`: it reads catalogues and raises no order. This makes it the first
+family whose dry-run is not purely local — the pattern to copy if QC finds the
+same gap in a sibling. `netIds` subnet ids are additionally enforced on the
+DTO itself (`sub-` prefix), where the local check needs no catalogue.
+
 **An accepted resize order does not unsettle the cluster at once** (measured on
 staging, 2026-11-04): the PUT answers 200 with the order raised, but a poll
 issued immediately still reports the old shape while the cluster reads
@@ -1510,9 +1526,9 @@ relational resizes do, so polling the cluster is the only confirmation.
 | `memory_backup_handler.py` | 7 tools for MemoryStore backups (3 read, 1 dry-run, 3 write) |
 | `memory_config_handler.py` | 6 tools for MemoryStore configuration groups (3 read, 3 write) |
 | `memory_storage_handler.py` | 7 tools for MemoryStore backup storage (2 read, 2 dry-run, 3 write) |
-| `postgresql_cluster_handler.py` | 17 tools for PostgreSQL Clusters (5 read, 2 dry-run, 6 write, 2 destructive); the reads are **derived** from the relational listing; Multi-AZ via `netIds` |
+| `postgresql_cluster_handler.py` | 14 tools for PostgreSQL Clusters (5 read, 2 dry-run, 5 write, 2 destructive); the reads are **derived** from the relational listing; Multi-AZ via `netIds` — dry-runs register unconditionally, writes only under `--allow-write` |
 | `postgresql_backup_handler.py` | 6 tools for cluster backups, which are vBackup resources rather than vDB ones |
-| `redis_cluster_handler.py` | 12 tools for Redis Clusters (3 read, 3 dry-run, 4 write, 2 destructive); the family's own listing, a borrowed secrules read, and the `configId`/`configGroupId` inverse naming |
+| `redis_cluster_handler.py` | 12 tools for Redis Clusters (3 read, 3 dry-run, 4 write, 2 destructive); the family's own listing, a borrowed secrules read, the `configId`/`configGroupId` inverse naming, and the create's catalogue cross-check (`_validate_create_spec`) |
 | `redis_backup_handler.py` | 6 tools for Redis Cluster backups (5 read, 1 write) — vBackup resources under `/v1/backups`, plus the cached locations and policies |
 | `kafka_cluster_handler.py` | 14 tools for Kafka clusters, including the firewall rules (added and removed one at a time) |
 | `kafka_topic_handler.py` | 5 tools for topics |
@@ -1521,6 +1537,7 @@ relational resizes do, so polling the cluster is the only confirmation.
 | `prompts_handler.py` | 7 guidance topics as MCP prompts **and** as the `get_vdb_guide` tool |
 | `statuses.py` | Every status vocabulary (instance, backup, cluster, Kafka's three, the vBackup restore-point walk) plus `classify()` / `describe()` |
 | `models/` | `relational.py`, `memory.py`, `postgresql.py`, `redis_cluster.py`, `kafka.py`, `requests.py`, `catalog.py`, `_common.py`; `__init__.py` re-exports every name |
+| `tool_annotations.py` | The shared `READ` / `WRITE` / `DESTRUCTIVE` `ToolAnnotations` every registration picks from (registered picks are what clients auto-approve) |
 | `guards.py` | `require_write` and `require_sensitive_access` — second line of defence behind `--allow-write` / `--allow-sensitive-data-access` |
 
 ## Guidance lives in prompts, not in docstrings
