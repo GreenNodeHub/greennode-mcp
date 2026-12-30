@@ -19,6 +19,16 @@ authors = [
 [project.optional-dependencies]
 http = ["uvicorn>=0.30.0"]
 
+[dependency-groups]
+dev = [
+    "ruff>=0.9.7",
+    "pyright>=1.1.398",
+    "pytest>=9.1.1",
+    "pytest-asyncio>=0.26.0",
+    "pytest-cov>=4.1.0",
+    "respx>=0.21.0",
+]
+
 [project.scripts]
 "vdb-mcp-server" = "greennode.vdb_mcp_server.server:main"
 
