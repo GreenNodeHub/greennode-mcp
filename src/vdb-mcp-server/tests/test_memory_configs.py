@@ -483,6 +483,17 @@ async def test_update_still_succeeds_when_the_param_lookup_fails(handler):
             ),
         )
     )
+    respx.get(f"{MEMORY}/v1/configurations/{CONFIG_ID}/detail").mock(
+        return_value=httpx.Response(
+            200,
+            json=envelope(
+                _group(
+                    values={"databases": 16},
+                    instances=[{"id": INSTANCE_ID, "name": "cli-redis-test"}],
+                )
+            ),
+        )
+    )
     respx.get(f"{MEMORY}/v1/configurations/params").mock(
         return_value=httpx.Response(500, json={"message": "boom"})
     )
@@ -494,6 +505,55 @@ async def test_update_still_succeeds_when_the_param_lookup_fails(handler):
     assert result.changed_parameters == ["databases"]
     assert result.restart_required_parameters == [], "could not tell -- not a claim of safety"
     assert "RESTART_REQUIRED" in result.next_step or "Confirm" in result.next_step
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_update_sends_a_complete_body_off_the_group_row(handler):
+    """Same endpoint as the relational twin, same 400 for a thin body
+    (QC #40608): the PUT demands name/datastoreType/datastoreVersion, so the
+    handler fills them from the group's own detail rather than the caller."""
+    mock_iam(respx.mock)
+    put_route = respx.put(f"{MEMORY}/v1/configurations/update").mock(
+        return_value=httpx.Response(200, json=envelope(_group(values={"databases": 16})))
+    )
+    respx.get(f"{MEMORY}/v1/configurations/{CONFIG_ID}/detail").mock(
+        return_value=httpx.Response(200, json=envelope(_group(values={"databases": 16})))
+    )
+
+    await handler.update_memory_configuration(
+        CONFIG_ID, UpdateConfigurationDto(values={"databases": 16})
+    )
+
+    body = json.loads(put_route.calls.last.request.content)
+    assert body == {
+        "id": CONFIG_ID,
+        "name": "redis72",
+        "datastoreType": "Redis",
+        "datastoreVersion": "7.2",
+        "values": {"databases": 16},
+    }
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_update_refuses_when_the_group_cannot_be_read(handler):
+    """Without the detail row the required fields cannot be filled; sending
+    the thin body anyway would only collect the platform's 400s."""
+    mock_iam(respx.mock)
+    put_route = respx.put(f"{MEMORY}/v1/configurations/update").mock(
+        return_value=httpx.Response(200, json=envelope(_group()))
+    )
+    respx.get(f"{MEMORY}/v1/configurations/{CONFIG_ID}/detail").mock(
+        return_value=httpx.Response(500, json={"message": "boom"})
+    )
+
+    with pytest.raises(ValueError, match="Could not read configuration group"):
+        await handler.update_memory_configuration(
+            CONFIG_ID, UpdateConfigurationDto(values={"databases": 16})
+        )
+
+    assert not put_route.called, "no update may be attempted"
 
 
 @respx.mock

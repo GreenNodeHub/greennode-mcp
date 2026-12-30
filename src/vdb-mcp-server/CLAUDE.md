@@ -533,6 +533,22 @@ database into `RESTART_REQUIRED`. The re-read exists to prevent that specific
 lie. The re-read's own `values` can still lag a moment behind the write;
 `datastore_*` and `instances` are reliable.
 
+**The update also demands a COMPLETE request body, which the shared schema does
+not say (measured on stg 2026-12-28, QC #40608).** The relational and memory
+update tools share the gateway's one `UpdateConfigGroupRequest` schema, which
+marks only `id` and `values` — but the server refuses a body without `name`
+(`400 "Config group name is required"`), then `datastoreType`, then
+`datastoreVersion`, one 400 at a time, and answers 200 to the full five-field
+body. So `update_relational_configuration` and `update_memory_configuration`
+both pre-read the group (`GET /v1/configurations/id?id=...` and
+`GET /v1/configurations/{id}/detail`) and fill the three identity fields off
+its own row — the caller passes only the values — and refuse locally with
+"Could not read configuration group" when that read fails, since a partial
+body would only collect the same 400s. This is the **sixth** field set in this
+package whose documented shape the server does not implement (after the backup
+`description`, the relational `deployType`, the memory create's `deployType`,
+`configId: ""`, and the Kafka create's `tags`/`configGroupVersionId`).
+
 **Polling right after an async action returns the pre-action status.** A
 `get_relational_instance` issued seconds after a reboot still reports the old
 status, so `settled`/`attention` is not a "done" signal there — wait for the

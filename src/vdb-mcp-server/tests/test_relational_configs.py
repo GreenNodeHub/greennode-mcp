@@ -508,6 +508,12 @@ def test_create_dto_forbids_unknown_fields():
 
 
 def _mock_update(mock, *, instances, values):
+    # The update reads the group first: the endpoint demands a complete body
+    # (id, name, datastoreType, datastoreVersion, values), so the handler
+    # fills the three identity fields off the group's own row.
+    mock.get(f"{RELATIONAL}/v1/configurations/id").mock(
+        return_value=httpx.Response(200, json=envelope(_config()))
+    )
     mock.put(f"{RELATIONAL}/v1/configurations/update").mock(
         return_value=httpx.Response(
             200,
@@ -523,7 +529,11 @@ def _mock_update(mock, *, instances, values):
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_update_injects_the_id_and_sends_the_values(handler):
+async def test_update_injects_the_id_and_sends_a_complete_body(handler):
+    """The endpoint demands all five fields (QC #40608, measured on stg):
+    a body without name/datastoreType/datastoreVersion is refused one 400 at
+    a time. The handler fills the three identity fields off the group's own
+    row, so they cannot disagree with what the group actually is."""
     mock_iam(respx.mock)
     _mock_update(respx.mock, instances=[], values={"autocommit": 0})
     route = respx.put(f"{RELATIONAL}/v1/configurations/update")
@@ -532,7 +542,33 @@ async def test_update_injects_the_id_and_sends_the_values(handler):
         spec=UpdateConfigurationDto(values={"autocommit": 0}),
     )
     body = json.loads(route.calls.last.request.content)
-    assert body == {"id": "cfg-1111", "values": {"autocommit": 0}}
+    assert body == {
+        "id": "cfg-1111",
+        "name": "tf-mysql8",
+        "datastoreType": "MySQL",
+        "datastoreVersion": "8.0",
+        "values": {"autocommit": 0},
+    }
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_update_refuses_when_the_group_cannot_be_read(handler):
+    """Without the group row the required fields cannot be filled; sending
+    a partial body would only collect the platform's 400s."""
+    mock_iam(respx.mock)
+    put_route = respx.put(f"{RELATIONAL}/v1/configurations/update").mock(
+        return_value=httpx.Response(200, json=envelope(_config()))
+    )
+    respx.get(f"{RELATIONAL}/v1/configurations/id").mock(
+        return_value=httpx.Response(500, json={"message": "boom"})
+    )
+    with pytest.raises(ValueError, match="Could not read configuration group"):
+        await handler.update_relational_configuration(
+            config_id="cfg-1111",
+            spec=UpdateConfigurationDto(values={"autocommit": 0}),
+        )
+    assert not put_route.called, "no update may be attempted"
 
 
 def test_the_update_dto_has_no_id_of_its_own():
@@ -621,7 +657,10 @@ async def test_update_rereads_the_group_because_the_response_is_thin(handler):
         config_id="cfg-1111",
         spec=UpdateConfigurationDto(values={"innodb_buffer_pool_size": 134217728}),
     )
-    assert detail.calls.call_count == 1, "the thin echo cannot answer the restart question"
+    assert detail.calls.call_count == 2, (
+        "one read fills the required body fields, one re-read answers the "
+        "restart question -- the thin echo cannot answer either"
+    )
     assert result.restart_required_parameters == ["innodb_buffer_pool_size"]
     assert [i.id for i in result.affected_instances] == ["db-1111"]
     assert "RESTART_REQUIRED" in result.next_step
@@ -653,6 +692,14 @@ async def test_a_failing_param_lookup_does_not_fail_the_update(handler):
     """The extra call only enriches a warning; it must not lose a successful write."""
     mock_iam(respx.mock)
     respx.put(f"{RELATIONAL}/v1/configurations/update").mock(
+        return_value=httpx.Response(
+            200,
+            json=envelope(
+                _config(instances=[{"id": "db-1111", "name": "app-db"}], instanceCount=1)
+            ),
+        )
+    )
+    respx.get(f"{RELATIONAL}/v1/configurations/id").mock(
         return_value=httpx.Response(
             200,
             json=envelope(

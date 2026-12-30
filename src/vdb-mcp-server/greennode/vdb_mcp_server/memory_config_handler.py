@@ -466,7 +466,27 @@ class MemoryConfigHandler:
         """
         require_write(self.allow_write)
         validate_id(config_id, "config_id")
-        body = {"id": config_id, "values": spec.values}
+        # Same endpoint as the relational twin, same undocumented demand
+        # (measured on stg, QC #40608): the PUT refuses a body without name,
+        # then datastoreType, then datastoreVersion, one 400 at a time. Fill
+        # the three identity fields off the group's own detail row -- and
+        # refuse locally when that row cannot be read, since a partial body
+        # would only collect the same 400s.
+        try:
+            group = await self.get_memory_configuration(config_id=config_id)
+        except Exception as exc:
+            raise ValueError(
+                f"Could not read configuration group '{config_id}', so the complete body "
+                "the update endpoint requires (name, datastoreType, datastoreVersion) "
+                f"cannot be filled: {exc}"
+            ) from exc
+        body = {
+            "id": config_id,
+            "name": group.name,
+            "datastoreType": group.datastore_type,
+            "datastoreVersion": group.datastore_version,
+            "values": spec.values,
+        }
         raw = await self.client.call(
             "PUT", f"{BASE}/update", service=VDB_MEMORY_SERVICE, json=body
         )
